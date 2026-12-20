@@ -1,0 +1,37 @@
+# Model weights & archives (never commit large binaries)
+*.gguf
+*.bin
+*.safetensors
+models/*.gguf
+models/**/*.gguf
+models/*.bin
+*.rar
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
+# Local runtime configs & secrets
+config.json
+strata-x/config.json
+bench-history.json
+strata-x/bench-history.json
+.env
+*.local.json
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

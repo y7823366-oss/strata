@@ -1,0 +1,17 @@
+{
+  "mode_id": "auto_max",
+  "perf_id": "max_beast",
+  "ctx": 20480,
+  "threads": "auto",
+  "cpu_strict": true,
+  "auto_prewarm": true,
+  "kv": "q4_0",
+  "flash_attn": true,
+  "spec": "none",
+  "reasoning": "off",
+  "ngl": 99,
+  "moe_cache": 768,
+  "slots": 1,
+  "api_key": "strata-local",
+  "alias": "auto"
+}
