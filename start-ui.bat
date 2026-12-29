@@ -2,6 +2,7 @@
 setlocal
 title Strata Engine UI
 set "ROOT=%~dp0"
+cd /d "%ROOT%"
 
 set "PY="
 where python >nul 2>&1 && set "PY=python"

@@ -124,6 +124,7 @@ MOE_CACHE_OPTIONS = [0, 512, 768, 1024, 2048, 4096, 8192]
 KV_OPTIONS = ["q4_0", "iq4_nl", "q8_0", "f16"]
 SPEC_OPTIONS = ["none", "draft-mtp", "ngram-cache", "ngram-simple", "ngram-mod"]
 REASONING_OPTIONS = ["off", "auto", "on"]
+THINK_BUDGET_OPTIONS = [0, 64, 128, 192, 256, 512, -1]
 SLOTS_OPTIONS = [1, 2, 4]
 
 
@@ -1242,6 +1243,25 @@ def build_thread_options(hw: HardwareProfile) -> list[int]:
 # ---------------------------------------------------------------------------
 # GGUF Header Inspection & Model Discovery
 # ---------------------------------------------------------------------------
+def _coalesce_byte_ranges(
+    ranges: list[tuple[str, int, int]], max_gap: int = 64
+) -> list[tuple[str, int, int]]:
+    """Merge adjacent/overlapping (path, start, length) spans within max_gap bytes."""
+    out: list[tuple[str, int, int]] = []
+    for sp, start, length in ranges:
+        if length <= 0:
+            continue
+        if out and out[-1][0] == sp:
+            prev_p, prev_s, prev_l = out[-1]
+            prev_end = prev_s + prev_l
+            if prev_s <= start <= prev_end + max_gap:
+                new_end = max(prev_end, start + length)
+                out[-1] = (prev_p, prev_s, new_end - prev_s)
+                continue
+        out.append((sp, start, length))
+    return out
+
+
 def inspect_gguf_header(path: str) -> dict:
     info = {
         "arch": "unknown",
@@ -1257,7 +1277,9 @@ def inspect_gguf_header(path: str) -> dict:
         "total_gb": 0.0,
         "active_shard_gb": 0.0,
         "ple_gb": 0.0,
+        "dense_gb": 0.0,
         "active_shards": [path] if path else [],
+        "prewarm_ranges": [],
     }
     try:
         m = SPLIT_RE.match(os.path.basename(path))
@@ -1272,13 +1294,19 @@ def inspect_gguf_header(path: str) -> dict:
         existing_shards = [sp for sp in shard_paths if os.path.isfile(sp)]
         info["total_gb"] = sum(os.path.getsize(sp) for sp in existing_shards) / (1024**3)
         active_shards: list[str] = []
+        dense_ranges: list[tuple[str, int, int]] = []
+        expert_ranges: list[tuple[str, int, int]] = []
         ple_bytes = 0
         active_bytes = 0
+        dense_bytes = 0
 
         for sp in existing_shards:
             sp_size = os.path.getsize(sp)
             shard_has_ple = False
             shard_has_other = False
+            alignment = 32
+            shard_tensors: list[tuple[int, str]] = []
+            data_start = 0
             with open(sp, "rb") as f:
                 if f.read(4) != b"GGUF":
                     continue
@@ -1316,6 +1344,8 @@ def inspect_gguf_header(path: str) -> dict:
                         info["arch"] = v
                     elif k == "general.name" and isinstance(v, str):
                         info["model_name"] = v
+                    elif k == "general.alignment" and isinstance(v, int) and v > 0:
+                        alignment = v
                     elif k.endswith(".block_count") and isinstance(v, int):
                         info["block_count"] = v
                     elif k.endswith(".context_length") and isinstance(v, int):
@@ -1326,13 +1356,16 @@ def inspect_gguf_header(path: str) -> dict:
                         info["experts_used"] = v
                     elif k.endswith(".embedding_length_per_layer_input") or ".ple." in k:
                         info["has_ple"] = True
-                    elif ".ssm." in k:
+                    elif ".ssm." in k or ".shortconv." in k:
                         info["has_ssm"] = True
 
                 for _ in range(nt):
                     tname = rs()
                     nd = struct.unpack("<I", f.read(4))[0]
-                    f.read(nd * 8 + 12)
+                    if nd > 0:
+                        f.read(nd * 8)
+                    _ttype, rel_off = struct.unpack("<IQ", f.read(12))
+                    shard_tensors.append((rel_off, tname))
                     low_t = tname.lower()
                     if "per_layer_token_embd" in low_t or ".ple." in low_t:
                         info["has_ple"] = True
@@ -1341,14 +1374,53 @@ def inspect_gguf_header(path: str) -> dict:
                         shard_has_other = True
                     if "nextn" in low_t or ".mtp." in low_t:
                         info["has_mtp"] = True
-                    if ".ssm." in low_t:
+                    if ".ssm." in low_t or ".shortconv." in low_t:
                         info["has_ssm"] = True
 
-            if shard_has_ple and not shard_has_other:
-                ple_bytes += sp_size
+                header_end = f.tell()
+                data_start = ((header_end + alignment - 1) // alignment) * alignment
+
+            sorted_t = sorted(shard_tensors, key=lambda x: x[0])
+            has_real_offsets = (
+                bool(sorted_t)
+                and sp_size > data_start
+                and (data_start + sorted_t[-1][0] < sp_size)
+                and (len(sorted_t) == 1 or sorted_t[-1][0] > sorted_t[0][0])
+            )
+            if has_real_offsets:
+                if shard_has_other:
+                    active_bytes += data_start
+                    dense_bytes += data_start
+                    dense_ranges.append((sp, 0, data_start))
+                    active_shards.append(sp)
+                else:
+                    ple_bytes += data_start
+
+                for idx, (rel_off, tname) in enumerate(sorted_t):
+                    abs_start = data_start + rel_off
+                    abs_end = (data_start + sorted_t[idx + 1][0]) if (idx + 1 < len(sorted_t)) else sp_size
+                    sz = max(0, abs_end - abs_start)
+                    if sz <= 0:
+                        continue
+                    low_t = tname.lower()
+                    if "per_layer_token_embd" in low_t or ".ple." in low_t:
+                        ple_bytes += sz
+                    else:
+                        active_bytes += sz
+                        if "_exps." in low_t:
+                            expert_ranges.append((sp, abs_start, sz))
+                        else:
+                            dense_bytes += sz
+                            dense_ranges.append((sp, abs_start, sz))
             else:
-                active_bytes += sp_size
-                active_shards.append(sp)
+                if shard_has_ple and not shard_has_other:
+                    ple_bytes += sp_size
+                else:
+                    active_bytes += sp_size
+                    dense_bytes += sp_size
+                    active_shards.append(sp)
+                    if sp_size > 0:
+                        dense_ranges.append((sp, 0, sp_size))
 
         if not active_shards and existing_shards:
             active_shards = [existing_shards[0]]
@@ -1356,6 +1428,8 @@ def inspect_gguf_header(path: str) -> dict:
         info["active_shards"] = active_shards
         info["active_shard_gb"] = active_bytes / (1024**3)
         info["ple_gb"] = ple_bytes / (1024**3)
+        info["dense_gb"] = dense_bytes / (1024**3)
+        info["prewarm_ranges"] = _coalesce_byte_ranges(dense_ranges) + _coalesce_byte_ranges(expert_ranges)
     except Exception:
         pass
     return info
@@ -1489,6 +1563,13 @@ class EngineController:
         self.flash_attn = True
         self.spec_idx = 0  # none
         self.reasoning_idx = 0  # off
+        self.think_budget_idx = THINK_BUDGET_OPTIONS.index(192)
+        self.disk_cache = True
+        self.prompt_cache_dir = os.path.join(
+            os.path.dirname(self.config_path) or PROJECT_ROOT,
+            ".strata-cache",
+            "prompt-cache",
+        )
         self.ngl_idx = 0  # 99
         self.moe_cache_idx = self._default_moe_cache_idx()
         self.slots_idx = 0  # 1 slot for max single-user speed
@@ -1575,10 +1656,16 @@ class EngineController:
         return MOE_CACHE_OPTIONS.index(best)
 
     @property
-    def active_alias(self) -> str:
+    def server_aliases(self) -> str:
         if self.alias_cfg and self.alias_cfg.lower() != "auto":
-            return self.alias_cfg
+            cleaned = ",".join(p.strip() for p in self.alias_cfg.split(",") if p.strip())
+            if cleaned:
+                return cleaned
         return derive_model_alias(self.model_info)
+
+    @property
+    def active_alias(self) -> str:
+        return self.server_aliases.split(",", 1)[0]
 
     @property
     def engine_base_url(self) -> str:
@@ -1628,6 +1715,10 @@ class EngineController:
             self.spec_idx = SPEC_OPTIONS.index(cfg["spec"])
         if cfg.get("reasoning") in REASONING_OPTIONS:
             self.reasoning_idx = REASONING_OPTIONS.index(cfg["reasoning"])
+        if cfg.get("think_budget") in THINK_BUDGET_OPTIONS:
+            self.think_budget_idx = THINK_BUDGET_OPTIONS.index(cfg["think_budget"])
+        if isinstance(cfg.get("disk_cache"), bool):
+            self.disk_cache = cfg["disk_cache"]
         if cfg.get("ngl") in NGL_OPTIONS:
             self.ngl_idx = NGL_OPTIONS.index(cfg["ngl"])
         if cfg.get("moe_cache") in MOE_CACHE_OPTIONS:
@@ -1647,6 +1738,8 @@ class EngineController:
             "flash_attn": self.flash_attn,
             "spec": SPEC_OPTIONS[self.spec_idx],
             "reasoning": REASONING_OPTIONS[self.reasoning_idx],
+            "think_budget": THINK_BUDGET_OPTIONS[self.think_budget_idx],
+            "disk_cache": self.disk_cache,
             "ngl": NGL_OPTIONS[self.ngl_idx],
             "moe_cache": MOE_CACHE_OPTIONS[self.moe_cache_idx],
             "slots": SLOTS_OPTIONS[self.slots_idx],
@@ -1708,6 +1801,10 @@ class EngineController:
                     self.spec_idx = int(value)
                 elif key == "reasoning" and int(value) in range(len(REASONING_OPTIONS)):
                     self.reasoning_idx = int(value)
+                elif key == "think_budget" and int(value) in range(len(THINK_BUDGET_OPTIONS)):
+                    self.think_budget_idx = int(value)
+                elif key == "disk_cache":
+                    self.disk_cache = bool(value)
                 elif key == "ngl" and int(value) in range(len(NGL_OPTIONS)):
                     self.ngl_idx = int(value)
                 elif key == "moe_cache" and int(value) in range(len(MOE_CACHE_OPTIONS)):
@@ -1897,14 +1994,22 @@ class EngineController:
             "-ctk", kv,
             "-ctv", kv,
             "-fa", fa,
-            "--reasoning", reas,
         ]
+        tb_val = int(ov.get("think_budget", THINK_BUDGET_OPTIONS[self.think_budget_idx]))
         if reas == "off":
-            flags.append("--no-reasoning-preserve")
+            flags += ["--reasoning", "off", "--reasoning-budget", "0", "--no-reasoning-preserve"]
+        elif reas == "auto":
+            flags += ["--reasoning", "auto", "--reasoning-budget", str(tb_val), "--no-reasoning-preserve"]
+        else:
+            flags += ["--reasoning", "on", "--reasoning-budget", str(tb_val)]
 
-        # Speculative decoding
+        if bool(ov.get("disk_cache", self.disk_cache)) and os.path.isdir(self.prompt_cache_dir):
+            flags += ["-cdisk", self.prompt_cache_dir, "--cache-disk-max-size", "2048"]
+
+        # Speculative decoding (guard draft-mtp when model lacks MTP head)
         if spec == "draft-mtp":
-            flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--spec-draft-n-min", "1"]
+            if not mi or mi.get("has_mtp", True):
+                flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "--spec-draft-n-min", "1"]
         elif spec != "none":
             flags += ["--spec-type", spec]
 
@@ -2003,12 +2108,17 @@ class EngineController:
             self.logs.append("2. Select/refresh model in the UI")
             return
 
+        if self.disk_cache:
+            try:
+                os.makedirs(self.prompt_cache_dir, exist_ok=True)
+            except Exception:
+                pass
         flags = self.build_flags(flag_override)
         perf = PERF_PROFILES[self.perf_idx]
         cmd = [
             self.llama_exe,
             "-m", self.model_info["path"],
-            "--alias", self.active_alias,
+            "--alias", self.server_aliases,
             "--host", self.host,
             "--port", str(self.port),
             "--api-key", self.api_key,
@@ -2017,6 +2127,8 @@ class EngineController:
         ]
         self.logs.append(f"[HW] {self.hw.cpu_name} | {self.hw.summary_badge()} | {self.hw.ram_total_gb:.1f} GB RAM")
         self.logs.append(f"[ENGINE] {MODES[self.mode_idx]['label']} -> {self.resolve_effective_mode()} | Profile: {perf['label']}")
+        if SPEC_OPTIONS[self.spec_idx] == "draft-mtp" and not self.model_info.get("has_mtp", False):
+            self.logs.append("[NOTE] Model has no MTP draft head — ignoring draft-mtp")
         self.logs.append(f"[FLAGS] {' '.join(flags)}")
         try:
             self.proc = start_contained_process(cmd, perf, self.job)
@@ -2081,25 +2193,38 @@ class EngineController:
 
         def _worker():
             mi = self.model_info or {}
-            # Stream only non-PLE active shards when RAM cannot hold full model
-            if mi.get("has_ple") and self.hw.ram_total_gb < (float(mi.get("total_gb", 0.0)) + 4.5):
-                paths = list(mi.get("active_shards") or [mi["path"]])
+            # Always stream prioritized non-PLE ranges when available (dense layers first, then routed experts)
+            raw_ranges = mi.get("prewarm_ranges") or []
+            if raw_ranges:
+                ranges = [
+                    (p, int(off), int(ln))
+                    for (p, off, ln) in raw_ranges
+                    if os.path.isfile(p) and int(ln) > 0
+                ]
             else:
-                paths = [mi["path"]]
-            paths = [p for p in paths if os.path.isfile(p)]
-            if not paths:
+                if mi.get("has_ple") and self.hw.ram_total_gb < (float(mi.get("total_gb", 0.0)) + 4.5):
+                    paths = list(mi.get("active_shards") or [mi["path"]])
+                else:
+                    paths = [mi["path"]]
+                ranges = [(p, 0, os.path.getsize(p)) for p in paths if os.path.isfile(p)]
+
+            if not ranges:
                 self.prewarm_running = False
                 self.prewarm_status = "No shard found"
                 return
 
             chunk = 16 * 1024 * 1024
             try:
-                total_bytes = max(1, sum(os.path.getsize(p) for p in paths))
+                total_bytes = max(1, sum(ln for _, _, ln in ranges))
                 read_total = 0
+                bytes_since_ram_check = 0
                 t0 = time.time()
-                for sp in paths:
+                for sp, start_off, length in ranges:
                     with open(sp, "rb") as f:
-                        while True:
+                        if start_off > 0:
+                            f.seek(start_off)
+                        remaining = length
+                        while remaining > 0:
                             if self.prewarm_stop:
                                 self.prewarm_status = "Paused / stopped"
                                 return
@@ -2107,15 +2232,19 @@ class EngineController:
                             while self.tel.get("active_slots", 0) > 0 and not self.prewarm_stop:
                                 self.prewarm_status = f"Yielding to inference ({self.prewarm_pct:.0f}%)"
                                 time.sleep(0.25)
-                            buf = f.read(chunk)
+                            buf = f.read(min(chunk, remaining))
                             if not buf:
                                 break
-                            read_total += len(buf)
+                            n_read = len(buf)
+                            remaining -= n_read
+                            read_total += n_read
+                            bytes_since_ram_check += n_read
                             self.prewarm_pct = min(100.0, (read_total / total_bytes) * 100.0)
-                            if (read_total % (64 * 1024 * 1024)) == 0:
+                            if bytes_since_ram_check >= 64 * 1024 * 1024:
+                                bytes_since_ram_check = 0
                                 used_gb, tot_gb, _, _ = get_ram_stats()
                                 avail_gb = tot_gb - used_gb
-                                floor_gb = max(2.2, tot_gb * 0.14)
+                                floor_gb = max(3.0, tot_gb * 0.19) if tot_gb < 20.0 else max(2.2, tot_gb * 0.14)
                                 if avail_gb < floor_gb:
                                     elapsed = max(0.1, time.time() - t0)
                                     self.prewarm_status = (
@@ -2407,6 +2536,8 @@ class EngineController:
                 "flash_attn": self.flash_attn,
                 "spec": self.spec_idx,
                 "reasoning": self.reasoning_idx,
+                "think_budget": self.think_budget_idx,
+                "disk_cache": self.disk_cache,
                 "ngl": self.ngl_idx,
                 "moe_cache": self.moe_cache_idx,
                 "slots": self.slots_idx,
@@ -2424,6 +2555,17 @@ class EngineController:
                 "kv": [{"label": v} for v in KV_OPTIONS],
                 "spec": [{"label": v} for v in SPEC_OPTIONS],
                 "reasoning": [{"label": v} for v in REASONING_OPTIONS],
+                "think_budget": [
+                    {
+                        "label": (
+                            "0 (instant / no think)" if v == 0 else
+                            "Unlimited (-1)" if v < 0 else
+                            f"{v} tokens (fast agent)" if v == 192 else
+                            f"{v} tokens"
+                        )
+                    }
+                    for v in THINK_BUDGET_OPTIONS
+                ],
                 "ngl": [{"label": str(v)} for v in NGL_OPTIONS],
                 "moe_cache": [{"label": f"{v} MiB"} for v in MOE_CACHE_OPTIONS],
                 "slots": [{"label": f"{v} slot(s)"} for v in SLOTS_OPTIONS],
@@ -2456,6 +2598,7 @@ class EngineController:
                 "total_gb": round(float(m.get("total_gb", 0.0)), 2),
                 "active_shard_gb": round(float(m.get("active_shard_gb", 0.0)), 2),
                 "ple_gb": round(float(m.get("ple_gb", 0.0)), 2),
+                "dense_gb": round(float(m.get("dense_gb", 0.0)), 2),
             },
             "models": [
                 {

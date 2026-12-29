@@ -165,6 +165,27 @@ td .best{color:var(--teal);font-weight:700}
 #stopBtn.show{display:inline-block}
 .chat-empty{color:var(--dim);font-size:13px;padding:30px 6px}
 
+/* ---------- night agent ---------- */
+#agForm{display:grid;grid-template-columns:1fr 1fr 120px;gap:10px;margin-bottom:10px}
+@media(max-width:980px){#agForm{grid-template-columns:1fr}}
+#agForm input,#agGoal{background:var(--surf2);border:1px solid var(--line);border-radius:7px;color:var(--tx);padding:8px 10px;font:13px var(--font-ui);outline:none;width:100%}
+#agForm input:focus,#agGoal:focus{border-color:#f2a33c66}
+#agGoal{height:76px;resize:vertical;margin-bottom:10px}
+#agStats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:14px 0}
+@media(max-width:980px){#agStats{grid-template-columns:repeat(2,1fr)}}
+#agSplit{display:grid;grid-template-columns:1.1fr 1fr;gap:14px}
+@media(max-width:980px){#agSplit{grid-template-columns:1fr}}
+#agTasks{display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto}
+.ag-task{border:1px solid var(--line);border-radius:8px;padding:9px 12px;background:var(--surf2)}
+.ag-task .top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:600;font-size:13px}
+.ag-task .meta{font:11px var(--font-mono);color:var(--mut);margin-top:4px}
+.ag-st{font:600 10.5px var(--font-mono);padding:2px 8px;border-radius:12px;border:1px solid var(--line);text-transform:uppercase}
+.ag-st.done{color:var(--teal);border-color:#38d1b255}
+.ag-st.in_progress{color:var(--amber);border-color:#f2a33c55}
+.ag-st.blocked{color:var(--red);border-color:#ef6a5f55}
+.ag-st.pending{color:var(--mut)}
+#agLog{font:11.5px/1.6 var(--font-mono);height:360px;overflow-y:auto;background:var(--surf2);border:1px solid var(--line);border-radius:8px;padding:10px;white-space:pre-wrap;word-break:break-word;color:var(--mut)}
+
 /* ---------- logs ---------- */
 #logBar{display:flex;gap:10px;margin-bottom:12px;align-items:center}
 #logFilter{flex:1;background:var(--surf);border:1px solid var(--line);border-radius:7px;color:var(--tx);padding:8px 12px;font:13px var(--font-ui);outline:none}
@@ -188,7 +209,8 @@ td .best{color:var(--teal);font-weight:700}
     <button data-v="engine">Engine <kbd>2</kbd></button>
     <button data-v="bench">Bench &amp; Tune <kbd>3</kbd></button>
     <button data-v="chat">Chat <kbd>4</kbd></button>
-    <button data-v="logs">Logs <kbd>5</kbd></button>
+    <button data-v="agent">Night Agent <kbd>5</kbd></button>
+    <button data-v="logs">Logs <kbd>6</kbd></button>
   </nav>
   <div id="railStatus">—</div>
 </aside>
@@ -314,6 +336,48 @@ td .best{color:var(--teal);font-weight:700}
     </div>
   </section>
 
+  <!-- NIGHT AGENT -->
+  <section class="view" id="v-agent">
+    <div class="panel">
+      <h3>Strata Night-Builder — Autonomous Overnight Agent <span id="agStatusBadge" style="color:var(--teal);font-family:var(--font-mono)">IDLE</span></h3>
+      <div id="agForm">
+        <input id="agWorkspace" value="./projects/night-app" placeholder="Target workspace folder (e.g. ./projects/my-app)">
+        <input id="agTestCmd" placeholder="Optional verify/test command (e.g. python -m unittest)">
+        <input id="agMaxTasks" type="number" min="1" max="15" value="8" title="Max atomic tasks">
+      </div>
+      <textarea id="agGoal" placeholder="Describe what to build or fix while you sleep (e.g. Build a Python SQLite task manager CLI with JSON export and full unittest suite)..."></textarea>
+      <div class="bench-actions" style="margin-bottom:0">
+        <button class="abtn primary" id="agStartBtn" type="button">Start Overnight Build</button>
+        <button class="abtn tune" id="agResumeBtn" type="button">Resume Saved Run</button>
+        <button class="abtn" id="agDeskBtn" type="button">Use Desktop</button>
+        <button class="abtn" id="agOpenBtn" type="button">Open Folder</button>
+        <button class="abtn" id="agStopBtn" type="button" style="border-color:#ef6a5f66;color:var(--red)">Stop Agent</button>
+      </div>
+      <div id="agOutBar" style="margin-top:10px;padding:8px 10px;border-radius:7px;background:var(--surf2);border:1px solid var(--line);font:12px var(--font-mono);color:var(--mut)">
+        <div>Output folder: <b id="agOutPath" style="color:var(--tx)">—</b></div>
+        <div style="margin-top:4px">Created files: <span id="agFiles" style="color:var(--teal)">none yet</span></div>
+      </div>
+    </div>
+
+    <div id="agStats">
+      <div class="hw-kv"><div class="k">Task Progress</div><div class="v" id="agProg">0 / 0 (0%)</div><div class="s" id="agAttempt">Idle</div></div>
+      <div class="hw-kv"><div class="k">Fresh-Context Resets</div><div class="v" id="agResets">0</div><div class="s">Flat 2K-5K context</div></div>
+      <div class="hw-kv"><div class="k">Anti-Stuck Actions</div><div class="v" id="agBreaks">0 breaks · 0 pivots</div><div class="s" id="agRollbacks">0 rollbacks</div></div>
+      <div class="hw-kv"><div class="k">Git Checkpoints</div><div class="v" id="agCommits">0</div><div class="s" id="agTools">0 tool calls</div></div>
+    </div>
+
+    <div id="agSplit">
+      <div class="panel">
+        <h3>Atomic Task Queue</h3>
+        <div id="agTasks"><div style="color:var(--dim);font-size:13px">Enter a goal above and click Start Overnight Build.</div></div>
+      </div>
+      <div class="panel">
+        <h3>Live Agent Activity</h3>
+        <div id="agLog">Waiting for run...</div>
+      </div>
+    </div>
+  </section>
+
   <!-- LOGS -->
   <section class="view" id="v-logs">
     <div id="logBar">
@@ -357,7 +421,7 @@ function setTab(v){
 $("#nav").addEventListener("click", e=>{ const b = e.target.closest("button"); if(b) setTab(b.dataset.v); });
 document.addEventListener("keydown", e=>{
   if(e.target.matches("input,textarea,select")) return;
-  const map = {"1":"overview","2":"engine","3":"bench","4":"chat","5":"logs"};
+  const map = {"1":"overview","2":"engine","3":"bench","4":"chat","5":"agent","6":"logs"};
   if(map[e.key]) setTab(map[e.key]);
 });
 
@@ -385,7 +449,7 @@ const PILL = {ready:"ready", generating:"gen", prefill:"prefill", loading:"loadi
 function renderTop(){
   const m = S.model||{};
   $("#tModel").textContent = m.name || "No model (place .gguf in models/)";
-  let tags = [m.arch, m.experts? m.experts+" experts":null, m.has_ple?"PLE":null, m.has_mtp?"MTP":null, m.has_ssm?"SSM":null, m.shards>1? m.shards+" shards":null, m.total_gb? m.total_gb+" GB":null].filter(Boolean);
+  let tags = [m.arch, m.experts? m.experts+" experts":null, m.has_ple?(m.ple_gb?`PLE ${m.ple_gb}G`:"PLE"):null, m.has_mtp?"MTP":null, m.has_ssm?"SSM":null, m.shards>1? m.shards+" shards":null, m.total_gb? m.total_gb+" GB":null].filter(Boolean);
   $("#tTags").textContent = tags.join(" · ");
   const st = S.status;
   $("#tPill").className = "pill " + (PILL[st.code]||"standby");
@@ -470,6 +534,8 @@ const SETTING_META = [
   ["flash_attn","FlashAttention","toggle"],
   ["spec","Speculative draft","select"],
   ["reasoning","Thinking / reason","select"],
+  ["think_budget","Think token budget","select"],
+  ["disk_cache","NVMe disk KV cache","toggle"],
   ["slots","Parallel slots (-np)","select"],
   ["ngl","GPU layers (-ngl)","select"],
   ["moe_cache","MoE GPU cache","select"],
@@ -595,7 +661,7 @@ $("#chatForm").addEventListener("submit", async e=>{
     else{
       const reader = r.body.getReader();
       const dec = new TextDecoder();
-      let buf = "", finalStats = "";
+      let buf = "", finalStats = "", thinkBuf = "", ansBuf = "";
       chat[chat.length-1] = {role:"bot", text:""};
       for(;;){
         const {done, value} = await reader.read();
@@ -609,12 +675,18 @@ $("#chatForm").addEventListener("submit", async e=>{
           if(payload === "[DONE]") continue;
           try{
             const j = JSON.parse(payload);
-            const delta = j.choices?.[0]?.delta?.content ?? "";
-            if(delta){
+            const dObj = j.choices?.[0]?.delta || {};
+            const rDelta = dObj.reasoning_content ?? dObj.reasoning ?? "";
+            const cDelta = dObj.content ?? "";
+            if(rDelta || cDelta){
               if(!tFirst) tFirst = performance.now();
               chunks++;
-              chat[chat.length-1].text += delta;
-              body.textContent = chat[chat.length-1].text;
+              if(rDelta) thinkBuf += rDelta;
+              if(cDelta) ansBuf += cDelta;
+              chat[chat.length-1].text = ansBuf || thinkBuf;
+              body.textContent = thinkBuf
+                ? (ansBuf ? `[thinking]\n${thinkBuf.trim()}\n[/thinking]\n\n${ansBuf}` : `[thinking]\n${thinkBuf}`)
+                : ansBuf;
               const elapsedGen = Math.max(0.05, (performance.now() - tFirst)/1000);
               const ttftS = (tFirst - t0)/1000;
               stats.textContent = `TTFT ${ttftS.toFixed(1)}s · ~${(chunks/elapsedGen).toFixed(1)} tok/s`;
@@ -683,11 +755,94 @@ $("#applyBtn").onclick = async ()=>{
   await fetch("/api/apply",{method:"POST"});
 };
 
+let agLogKey = "", agHydrated = false;
+function renderAgent(){
+  const a = S.agent || {};
+  if(!agHydrated && a.workspace){
+    agHydrated = true;
+    if(!$("#agGoal").value.trim() && a.goal) $("#agGoal").value = a.goal;
+    if($("#agWorkspace").value.trim() === "./projects/night-app") $("#agWorkspace").value = a.workspace;
+  }
+  const st = (a.status || "idle").toUpperCase();
+  $("#agStatusBadge").textContent = st;
+  $("#agStatusBadge").style.color = a.running ? "var(--amber)" : (st==="DONE" ? "var(--teal)" : (st==="ERROR" ? "var(--red)" : "var(--mut)"));
+  $("#agStartBtn").disabled = !!a.running;
+  $("#agResumeBtn").disabled = !!a.running;
+  $("#agStopBtn").disabled = !a.running;
+  $("#agProg").textContent = `${a.done_count||0} / ${a.total_count||0} (${a.progress_pct||0}%)`;
+  $("#agAttempt").textContent = a.running ? `Task ${(a.current_task_idx||0)+1} · Attempt ${a.current_attempt||1}/3` : (a.last_error || st);
+  const stt = a.stats || {};
+  $("#agResets").textContent = String(stt.context_resets||0);
+  $("#agBreaks").textContent = `${stt.loop_breaks||0} breaks · ${stt.pivots||0} pivots`;
+  $("#agRollbacks").textContent = `${stt.rollbacks||0} rollbacks · ${stt.engine_recoveries||0} recoveries`;
+  $("#agCommits").textContent = String(stt.commits||0);
+  $("#agTools").textContent = `${stt.tool_calls||0} tool calls`;
+  $("#agOutPath").textContent = a.workspace || "(not started yet)";
+  const wfiles = a.workspace_files || [];
+  $("#agFiles").textContent = wfiles.length ? wfiles.join(", ") : "none yet";
+  $("#agFiles").style.color = wfiles.length ? "var(--teal)" : "var(--amber)";
+
+  const tasks = a.tasks || [];
+  $("#agTasks").innerHTML = tasks.length
+    ? tasks.map(t=>`<div class="ag-task"><div class="top"><span>#${t.id} ${esc(t.title)}</span><span class="ag-st ${esc(t.status)}">${esc(t.status)}</span></div><div class="meta">attempts: ${t.attempts||0}${t.commit?` · git ${esc(t.commit)}`:""}${t.notes?` · ${esc(t.notes)}`:""}</div></div>`).join("")
+    : `<div style="color:var(--dim);font-size:13px">Enter a goal above and click Start Overnight Build.</div>`;
+
+  const evs = a.events || [];
+  const k = evs.length + "|" + (evs[evs.length-1]||"");
+  if(k !== agLogKey){
+    agLogKey = k;
+    const box = $("#agLog");
+    box.textContent = evs.length ? evs.join("\n") : "Waiting for run...";
+    box.scrollTop = box.scrollHeight;
+  }
+}
+$("#agStartBtn").onclick = async ()=>{
+  const r = await fetch("/api/agent/start",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      workspace: $("#agWorkspace").value.trim() || "./projects/night-app",
+      goal: $("#agGoal").value.trim(),
+      test_cmd: $("#agTestCmd").value.trim(),
+      max_tasks: +$("#agMaxTasks").value || 8,
+      resume: false
+    })
+  });
+  const j = await r.json().catch(()=>({}));
+  toast(j.message || j.error || (r.ok ? "Night Agent started!" : "Failed to start"));
+};
+$("#agResumeBtn").onclick = async ()=>{
+  const r = await fetch("/api/agent/start",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({workspace: $("#agWorkspace").value.trim() || "./projects/night-app", resume: true})
+  });
+  const j = await r.json().catch(()=>({}));
+  toast(j.message || j.error || (r.ok ? "Resumed Night Agent!" : "No saved run found"));
+};
+$("#agDeskBtn").onclick = ()=>{
+  const desk = (S && S.agent && S.agent.desktop_dir) ? S.agent.desktop_dir : "~/Desktop";
+  $("#agWorkspace").value = desk.replace(/[\\/]+$/, "") + "/night-app";
+  toast("Workspace set to Desktop folder — edit subfolder name if desired");
+};
+$("#agOpenBtn").onclick = async ()=>{
+  const ws = (S && S.agent && S.agent.workspace) ? S.agent.workspace : $("#agWorkspace").value.trim();
+  const r = await fetch("/api/agent/open",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({workspace: ws})
+  });
+  const j = await r.json().catch(()=>({}));
+  toast(j.ok ? `Opened ${j.path}` : (j.error || "Could not open folder"));
+};
+$("#agStopBtn").onclick = async ()=>{
+  await fetch("/api/agent/stop",{method:"POST"});
+  toast("Stopping Night Agent gracefully...");
+};
+
 function render(){
   renderTop();
   renderOverview();
   renderEngine();
   if(TAB==="bench") renderBench();
+  if(TAB==="agent") renderAgent();
   if(TAB==="logs") renderLogs();
 }
 poll();

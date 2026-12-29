@@ -15,16 +15,17 @@ Run small models blazingly fast **or** run huge 35B+ MoE models on 16 GB RAM lap
     - UMA / CPU-only PCs: automatically bypasses the iGPU (`--device none --no-op-offload -ngl 0`) to avoid slow CPU-GPU memory barrier stalls over shared RAM.
     - Discrete GPUs (model fits in VRAM): Full GPU offload (`-ngl 99 -fit on`), with `-sm row` across multiple discrete GPUs.
     - Discrete GPUs (large MoE exceeds VRAM): Hybrid GPU attention + CPU MoE (`--cpu-moe --moe-cache-mib <auto>`).
-  - **Adaptive Memory & Lazy PLE Streaming**: Inspects GGUF v2/v3 headers (including split shards) for `PLE` (Per-Layer Embeddings), `MTP`, and `SSM` tensors. Enables `-lzm on` automatically when RAM cannot hold the full model, scales `-cram` and `--ctx-checkpoints` to your RAM budget, and enables `--cache-reuse 256` for faster multi-turn chats.
+  - **Adaptive Memory & Lazy PLE Streaming**: Inspects GGUF v2/v3 headers at tensor-offset granularity (for both single-file and split-shard models, including `PTQ1_0` ternary lookup tables) to detect `PLE` (Per-Layer Embeddings), `MTP`, and `SSM` tensors. Enables `-lzm on` automatically when RAM cannot hold the full model, scales `-cram` and `--ctx-checkpoints` to your RAM budget, supports comma-separated `--alias` names, and enables `--cache-reuse 256` for faster multi-turn chats.
   - **OS-Level Process Acceleration (Windows)**: Disables Windows 11 **EcoQoS** power throttling, sets `MEMORY_PRIORITY_NORMAL` so Windows doesn't trim `mmap` pages prematurely, applies `HIGH_PRIORITY_CLASS` (`MAX BEAST`), enables 1 ms timer resolution, and attaches `llama-server` to a kill-on-close Job Object so zero orphan processes linger.
 - **Inference-Aware Auto Pre-Warm**
-  - After `/health` turns ready, sequentially warms active (non-PLE) weight shards into OS page cache in the background, **automatically yielding whenever a prompt is generating** and stopping safely above a RAM headroom floor.
+  - After `/health` turns ready, warms always-active dense layers first and routed MoE experts second into OS page cache while skipping embedded or sharded lazy `PLE` lookup tables, **automatically yielding whenever a prompt is generating** and stopping safely above a RAM headroom floor.
 - **1-Click Empirical Auto-Tuner**
   - Click **Auto-Tune This PC** in Strata-X (or press `[T]` in the TUI) to benchmark candidate CPU/GPU profiles on your actual hardware and model, record results, and auto-save the fastest winner.
 - **Two UIs + Headless Server**
   - **Strata Terminal UI (`strata-ui.py`)**: 4-tab Rich dashboard (`Overview`, `Controls`, `Bench & Tune`, `Logs`) with live speedometer, sparklines, presets (`F1`–`F3`), and API verification.
-  - **Strata-X Web Control Room (`strata-x/strata-x.py`)**: **Zero external dependencies** (pure Python stdlib + HTML/JS). Live canvas charts, hardware profile cards, clickable controls, model switcher, persistent benchmark history, and a **streaming chat playground** (system prompt, Stop button, Clear chat, live TTFT & tok/s).
-  - **Headless Mode (`start-server.bat` / `--headless`)**: Clean OpenAI-compatible `/v1` server with auto-profiling and auto-prewarm.
+  - **Strata-X Web Control Room (`strata-x/strata-x.py`)**: **Zero external dependencies** (pure Python stdlib + HTML/JS). Live canvas charts, hardware profile cards, clickable controls, model switcher, persistent benchmark history, a **streaming chat playground**, and the built-in **Night Agent (`Strata Night-Builder`)** tab.
+  - **Strata Night-Builder (`strata_agent.py` / `strata-agent.py` / `start-agent.bat`)**: Low-context autonomous overnight coding agent with atomic task decomposition, fresh-context resets per subtask, universal 4-layer tool parsing (OpenAI `tool_calls`, LFM2 native `<|tool_call_start|>`, XML, JSON), fuzzy indentation-tolerant patching, kill-tree command timeouts, fingerprinted loop breaking, 3-stage retry/pivot escalation, automatic Git checkpoints/rollbacks, engine watchdog auto-recovery, and `MORNING_REPORT.md` generation.
+  - **Headless Mode (`start-server.bat` / `--headless`)**: Clean OpenAI-compatible `/v1` server with auto-profiling, `--reasoning-budget` control, persistent NVMe disk KV cache (`-cdisk`), and auto-prewarm.
 
 ---
 

@@ -234,7 +234,7 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
             if m.get("experts"):
                 tags += f" · {m['experts']} experts"
             if m.get("has_ple"):
-                tags += " · PLE"
+                tags += f" · PLE {m['ple_gb']:.1f}G" if m.get("ple_gb", 0) > 0 else " · PLE"
             if m.get("has_mtp"):
                 tags += " · MTP"
             if m.get("shards", 1) > 1:
@@ -260,6 +260,8 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
         ("FlashAttention", "flash_attn"),
         ("Speculative Draft", "spec"),
         ("Thinking / Reason", "reasoning"),
+        ("Think Budget", "think_budget"),
+        ("Disk KV Cache", "disk_cache"),
         ("Parallel Slots (-np)", "slots"),
         ("GPU Layers (-ngl)", "ngl"),
         ("MoE GPU Cache", "moe_cache"),
@@ -295,6 +297,11 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
             return f"[cyan]{s} (max=1)[/cyan]" if s == "draft-mtp" else s
         if key == "reasoning":
             return core.REASONING_OPTIONS[eng.reasoning_idx].upper()
+        if key == "think_budget":
+            tb = core.THINK_BUDGET_OPTIONS[eng.think_budget_idx]
+            return "Unlimited" if tb < 0 else ("0 (Instant)" if tb == 0 else f"{tb} tok")
+        if key == "disk_cache":
+            return "[#34d399]ON (NVMe KV)[/#34d399]" if eng.disk_cache else "[dim]OFF[/dim]"
         if key == "slots":
             return f"{core.SLOTS_OPTIONS[eng.slots_idx]} slot(s)"
         if key == "ngl":
@@ -325,6 +332,10 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
                 eng.spec_idx = (eng.spec_idx + delta) % len(core.SPEC_OPTIONS)
             elif key == "reasoning":
                 eng.reasoning_idx = (eng.reasoning_idx + delta) % len(core.REASONING_OPTIONS)
+            elif key == "think_budget":
+                eng.think_budget_idx = (eng.think_budget_idx + delta) % len(core.THINK_BUDGET_OPTIONS)
+            elif key == "disk_cache":
+                eng.disk_cache = not eng.disk_cache
             elif key == "slots":
                 eng.slots_idx = (eng.slots_idx + delta) % len(core.SLOTS_OPTIONS)
             elif key == "ngl":
@@ -362,7 +373,7 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
         model_label = m.get("name", "None (drop .gguf in models/)")
         arch_tag = f"{m.get('arch', '?')} · {m.get('experts', 0)} exp" if m.get("experts") else m.get("arch", "—")
         if m.get("has_ple"):
-            arch_tag += " · PLE"
+            arch_tag += f" · PLE {m['ple_gb']:.1f}G" if m.get("ple_gb", 0) > 0 else " · PLE"
         if m.get("has_mtp"):
             arch_tag += " · MTP"
         if m.get("has_ssm"):

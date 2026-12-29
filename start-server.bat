@@ -2,6 +2,7 @@
 setlocal
 title Strata Headless Server
 set "ROOT=%~dp0"
+cd /d "%ROOT%"
 
 set "PY="
 where python >nul 2>&1 && set "PY=python"

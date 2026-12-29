@@ -15,6 +15,7 @@ import http.client
 import http.server
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ PROJECT_ROOT = os.path.dirname(HERE)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import strata_agent
 import strata_core as core
 
 DASHBOARD_HTML = os.path.join(HERE, "dashboard.html")
@@ -33,6 +35,7 @@ BENCH_PATH = os.path.join(HERE, "bench-history.json")
 DEFAULT_MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 
 ENGINE: core.EngineController | None = None
+AGENT: strata_agent.NightAgentController | None = None
 UI_PORT = 8090
 NO_ENGINE = False
 
@@ -79,7 +82,11 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self._send(500, "text/plain", b"dashboard.html not found next to strata-x.py")
         elif path == "/api/state":
-            self._send_json(eng.state_payload(ui_port=UI_PORT))
+            payload = eng.state_payload(ui_port=UI_PORT)
+            payload["agent"] = AGENT.state_dict(compact=True) if AGENT is not None else {}
+            self._send_json(payload)
+        elif path == "/api/agent":
+            self._send_json(AGENT.state_dict(compact=False) if AGENT is not None else {})
         elif path == "/api/models":
             self._send_json({"models": eng.models(force=True)})
         elif path == "/api/hardware":
@@ -126,6 +133,42 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/verify":
             eng.verify_async()
             self._send_json({"ok": True})
+        elif path == "/api/agent/start":
+            body = self._read_body()
+            if AGENT is None:
+                self._send_json({"ok": False, "error": "Agent unavailable"}, status=500)
+                return
+            ok, msg = AGENT.start_run(
+                workspace=str(body.get("workspace") or "./projects/night-app"),
+                goal=str(body.get("goal") or ""),
+                test_cmd=str(body.get("test_cmd") or ""),
+                max_tasks=int(body.get("max_tasks") or 8),
+                max_steps_per_task=int(body.get("max_steps") or 12),
+                git_checkpoint=bool(body.get("git_checkpoint", True)),
+                resume=bool(body.get("resume", False)),
+            )
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+        elif path == "/api/agent/stop":
+            if AGENT is not None:
+                AGENT.stop_run()
+            self._send_json({"ok": True})
+        elif path == "/api/agent/open":
+            body = self._read_body()
+            raw_ws = str(body.get("workspace") or (AGENT.workspace if AGENT else "") or "./projects/night-app")
+            target = strata_agent.resolve_requested_workspace(raw_ws, "", PROJECT_ROOT)
+            if not os.path.isdir(target):
+                parent = os.path.dirname(target)
+                target = parent if os.path.isdir(parent) else PROJECT_ROOT
+            try:
+                if core.IS_WINDOWS:
+                    os.startfile(target)  # type: ignore[attr-defined]
+                elif core.IS_MACOS:
+                    subprocess.Popen(["open", target])
+                else:
+                    subprocess.Popen(["xdg-open", target])
+                self._send_json({"ok": True, "path": target})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e), "path": target}, status=500)
         elif path == "/api/chat":
             self._chat_proxy(self._read_body())
         else:
@@ -207,7 +250,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def main():
-    global ENGINE, UI_PORT, NO_ENGINE
+    global ENGINE, AGENT, UI_PORT, NO_ENGINE
 
     parser = argparse.ArgumentParser(description="Strata-X — Universal Web Control Room for llama-server")
     parser.add_argument("-m", "--model", help="Path to .gguf model")
@@ -241,6 +284,7 @@ def main():
         ctx=args.ctx,
         threads=args.threads,
     )
+    AGENT = strata_agent.NightAgentController(engine_getter=lambda: ENGINE)
     _handler_ref = None
     if not NO_ENGINE:
         _handler_ref = core.register_exit_cleanup(ENGINE)
@@ -271,6 +315,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if AGENT is not None:
+            AGENT.stop_run()
         stop_poll.set()
         server.shutdown()
         if not NO_ENGINE:

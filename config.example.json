@@ -9,6 +9,8 @@
   "flash_attn": true,
   "spec": "none",
   "reasoning": "off",
+  "think_budget": 192,
+  "disk_cache": true,
   "ngl": 99,
   "moe_cache": 768,
   "slots": 1,

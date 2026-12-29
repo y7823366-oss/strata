@@ -15,6 +15,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import strata_agent as agent_mod
 import strata_core as core
 
 
@@ -112,6 +113,81 @@ class TestGgufInspector(unittest.TestCase):
             self.assertEqual(m["active_shards"][0], os.path.abspath(s1))
             self.assertEqual(core.derive_model_alias(m), "testmoe-35b")
 
+    def test_single_file_gguf_tensor_ranges_and_ple_exclusion(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "SingleFileMoE.gguf")
+            def _str(s: str) -> bytes:
+                b = s.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+
+            kv_pairs = [
+                ("general.architecture", 8, "qwen4exp"),
+                ("general.name", 8, "Single File MoE"),
+                ("qwen4exp.expert_count", 4, 256),
+            ]
+            # (name, rel_off, size_bytes) — contiguous non-overlapping payload
+            tensor_specs = [
+                ("token_embd.weight", 0, 1024),
+                ("blk.0.ffn_gate_exps.weight", 1024, 4096),
+                ("blk.1.attn_q.weight", 5120, 2048),
+                ("per_layer_token_embd.weight", 7168, 8192),
+            ]
+            with open(p, "wb") as f:
+                f.write(b"GGUF")
+                f.write(struct.pack("<IQQ", 3, len(tensor_specs), len(kv_pairs)))
+                for k, vt, v in kv_pairs:
+                    f.write(_str(k))
+                    f.write(struct.pack("<I", vt))
+                    if vt == 4:
+                        f.write(struct.pack("<I", int(v)))
+                    else:
+                        f.write(_str(str(v)))
+                for tname, rel_off, _sz in tensor_specs:
+                    f.write(_str(tname))
+                    f.write(struct.pack("<IQIQ", 1, 64, 0, rel_off))
+                header_end = f.tell()
+                data_start = ((header_end + 31) // 32) * 32
+                f.write(b"\x00" * (data_start - header_end))
+                f.write(b"\x01" * (1024 + 4096 + 2048 + 8192))
+
+            m = core.inspect_gguf_header(p)
+            self.assertTrue(m["has_ple"])
+            self.assertFalse(m["has_mtp"])
+            self.assertAlmostEqual(m["ple_gb"] * (1024**3), 8192, delta=1)
+            self.assertAlmostEqual(m["dense_gb"] * (1024**3), data_start + 1024 + 2048, delta=1)
+            self.assertAlmostEqual(m["active_shard_gb"] * (1024**3), data_start + 1024 + 4096 + 2048, delta=1)
+            ranges = m["prewarm_ranges"]
+            # Dense ranges (header+token_embd, blk.1.attn_q) must come before routed expert range, and PLE must be excluded
+            ple_start = data_start + 7168
+            for _sp, s, ln in ranges:
+                self.assertLessEqual(s + ln, ple_start)
+            total_warm = sum(ln for _sp, _s, ln in ranges)
+            self.assertEqual(total_warm, data_start + 1024 + 4096 + 2048)
+            # First range starts at 0 (header + token_embd), last range is the routed expert tensor
+            self.assertEqual(ranges[0][1], 0)
+            self.assertEqual(ranges[-1][1], data_start + 1024)
+            self.assertEqual(ranges[-1][2], 4096)
+
+    def test_lfm2moe_shortconv_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "LFM25-24B-A2B.gguf")
+            _write_synthetic_gguf_v3(
+                p,
+                [
+                    ("general.architecture", 8, "lfm2moe"),
+                    ("general.name", 8, "LFM2.5-24B-A2B"),
+                    ("lfm2moe.expert_count", 4, 64),
+                    ("lfm2moe.shortconv.l_cache", 4, 3),
+                ],
+                ["token_embd.weight", "blk.0.shortconv.conv.weight", "blk.2.ffn_gate_exps.weight"],
+            )
+            m = core.inspect_gguf_header(p)
+            self.assertEqual(m["arch"], "lfm2moe")
+            self.assertEqual(m["experts"], 64)
+            self.assertTrue(m["has_ssm"])
+            self.assertFalse(m["has_ple"])
+            self.assertFalse(m["has_mtp"])
+
 
 class TestAutoModeAndFlags(unittest.TestCase):
     def _make_engine(self, tmpdir: str, hw: core.HardwareProfile, model_info: dict | None = None):
@@ -192,6 +268,31 @@ class TestAutoModeAndFlags(unittest.TestCase):
             self.assertIn("--cpu-moe", flags)
             self.assertEqual(flags[flags.index("--device") + 1], "CUDA0")
 
+    def test_multi_alias_and_non_mtp_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            hw = core.HardwareProfile(
+                os_name="Windows",
+                cpu_name="Test 4C/8T",
+                logical_cpus=8,
+                physical_cores=4,
+                p_cores=4,
+                core_groups=[(0x3, 0), (0xC, 0), (0x30, 0), (0xC0, 0)],
+                decode_threads=4,
+                batch_threads=6,
+                decode_mask_hex="0x55",
+                batch_mask_hex="0xff",
+                simd_badge="AVX-512",
+                ram_total_gb=15.7,
+            )
+            mi = {"path": "m.gguf", "name": "m.gguf", "has_ple": True, "has_mtp": False, "total_gb": 20.4, "active_shard_gb": 16.2, "experts": 256}
+            eng = self._make_engine(td, hw, mi)
+            eng.alias_cfg = "pack-of-pups-heretic, qwen4-35b-uncensored"
+            self.assertEqual(eng.server_aliases, "pack-of-pups-heretic,qwen4-35b-uncensored")
+            self.assertEqual(eng.active_alias, "pack-of-pups-heretic")
+            eng.spec_idx = core.SPEC_OPTIONS.index("draft-mtp")
+            flags = eng.build_flags()
+            self.assertNotIn("--spec-type", flags)
+
 
 class TestRepoPrivacyAndPortability(unittest.TestCase):
     def test_no_hardcoded_user_paths_or_secrets(self):
@@ -204,14 +305,18 @@ class TestRepoPrivacyAndPortability(unittest.TestCase):
         ]
         files_to_scan = [
             "strata_core.py",
+            "strata_agent.py",
+            "strata-agent.py",
             "strata-ui.py",
             os.path.join("strata-x", "strata-x.py"),
             os.path.join("strata-x", "dashboard.html"),
             "start-ui.bat",
             "start-ui-x.bat",
             "start-server.bat",
+            "start-agent.bat",
             "start-ui.sh",
             "start-ui-x.sh",
+            "start-agent.sh",
             "config.example.json",
             "README.md",
         ]
@@ -224,6 +329,132 @@ class TestRepoPrivacyAndPortability(unittest.TestCase):
             for pat in patterns:
                 m = pat.search(text)
                 self.assertIsNone(m, f"Found hardcoded path/secret {m.group(0)!r} in {rel}" if m else "")
+
+
+class TestNightAgentAntiStuck(unittest.TestCase):
+    def test_universal_4_layer_tool_parser(self):
+        # 1. OpenAI tool_calls
+        a1 = agent_mod.parse_agent_actions({
+            "tool_calls": [{"id": "1", "function": {"name": "write_file", "arguments": '{"path":"a.py","content":"x=1\\n"}'}}]
+        })
+        self.assertEqual(a1, [("write_file", {"path": "a.py", "content": "x=1\n"})])
+
+        # 2. LFM2 native <|tool_call_start|>[...]<|tool_call_end|>
+        a2 = agent_mod.parse_agent_actions({
+            "content": "<|tool_call_start|>[write_file(path='b.py', code='print(42)\\n')]<|tool_call_end|>"
+        })
+        self.assertEqual(a2, [("write_file", {"path": "b.py", "content": "print(42)\n"})])
+
+        # 3. XML <action tool="patch_file" path="...">SEARCH/REPLACE</action>
+        a3 = agent_mod.parse_agent_actions({
+            "content": '<action tool="patch_file" path="a.py">\n<<<<<<< SEARCH\nx=1\n=======\nx=2\n>>>>>>> REPLACE\n</action>'
+        })
+        self.assertEqual(a3, [("patch_file", {"path": "a.py", "search": "x=1", "replace": "x=2"})])
+
+        # 4. Fenced JSON
+        a4 = agent_mod.parse_agent_actions({
+            "content": '```json\n{"tool": "run_cmd", "cmd": "python -m unittest"}\n```'
+        })
+        self.assertEqual(a4, [("run_cmd", {"command": "python -m unittest"})])
+
+    def test_fuzzy_patch_syntax_warning_and_path_sandbox(self):
+        with tempfile.TemporaryDirectory() as td:
+            res = agent_mod.tool_write_file(td, "mod.py", "def add(a, b):\n    return a + b\n")
+            self.assertIn("Syntax OK", res)
+
+            # Fuzzy patch with mismatched 2-space indentation vs 4-space file indentation
+            pres = agent_mod.tool_patch_file(
+                td, "mod.py", "def add(a, b):\n  return a + b", "def add(a, b):\n  return a + b + 1"
+            )
+            self.assertIn("fuzzy-indent", pres)
+            self.assertIn("Syntax OK", pres)
+            with open(os.path.join(td, "mod.py"), "r", encoding="utf-8") as f:
+                self.assertIn("return a + b + 1", f.read())
+
+            # Syntax warning on broken Python
+            bad = agent_mod.tool_write_file(td, "bad.py", "def broken(:\n    pass\n")
+            self.assertIn("SYNTAX WARNING", bad)
+
+            # Path traversal rejected
+            with self.assertRaises(ValueError):
+                agent_mod.resolve_safe_path(td, "../outside.py")
+
+    def test_kill_tree_command_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            t0 = __import__("time").time()
+            rc, out = agent_mod.tool_run_cmd(td, f'"{sys.executable}" -c "import time; time.sleep(30)"', timeout=2)
+            elapsed = __import__("time").time() - t0
+            self.assertEqual(rc, 124)
+            self.assertIn("[TIMEOUT", out)
+            self.assertLess(elapsed, 8.0)
+
+    def test_loop_fingerprint_and_context_compactor(self):
+        fp1 = agent_mod.fingerprint_action("read_file", {"path": "a.py", "start_line": 1})
+        fp2 = agent_mod.fingerprint_action("read_file", {"start_line": 1, "path": "a.py"})
+        self.assertEqual(fp1, fp2)
+
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {"role": "tool", "content": "X" * 600},
+            {"role": "assistant", "content": "step1"},
+            {"role": "tool", "content": "Y" * 600},
+            {"role": "assistant", "content": "step2"},
+            {"role": "tool", "content": "Z" * 600},
+            {"role": "assistant", "content": "step3"},
+        ]
+        comp = agent_mod.compact_messages(msgs, keep_recent=4)
+        self.assertIn("[compacted earlier step]", comp[2]["content"])
+        self.assertEqual(comp[-2]["content"], "Z" * 600)
+
+    def test_reasoning_budget_flag_generation(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = core.EngineController(
+                models_dir=os.path.join(td, "models"),
+                config_path=os.path.join(td, "config.json"),
+                api_key="test-key",
+                alias="test-alias",
+            )
+            eng.reasoning_idx = core.REASONING_OPTIONS.index("off")
+            f_off = eng.build_flags()
+            self.assertEqual(f_off[f_off.index("--reasoning-budget") + 1], "0")
+
+            eng.reasoning_idx = core.REASONING_OPTIONS.index("auto")
+            eng.think_budget_idx = core.THINK_BUDGET_OPTIONS.index(192)
+            f_auto = eng.build_flags()
+            self.assertEqual(f_auto[f_auto.index("--reasoning-budget") + 1], "192")
+            self.assertIn("--no-reasoning-preserve", f_auto)
+
+    def test_desktop_goal_workspace_resolution_and_path_self_heal(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_desk = os.path.join(td, "Desktop")
+            os.makedirs(fake_desk, exist_ok=True)
+            resolved = agent_mod.resolve_requested_workspace(
+                "./projects/night-app",
+                "i want new folder in the desctop name demo_site and make 3 files html,javascript and css",
+                base_root=td,
+                desktop_dir=fake_desk,
+            )
+            self.assertEqual(resolved, os.path.abspath(os.path.join(fake_desk, "demo_site")))
+            os.makedirs(resolved, exist_ok=True)
+            # Self-heal external Unix/Windows Desktop path referencing the same folder name
+            healed = agent_mod.resolve_safe_path(resolved, "/home/dev/Desktop/demo_site/index.html")
+            self.assertEqual(healed, os.path.abspath(os.path.join(resolved, "index.html")))
+
+    def test_empty_workspace_never_passes_verification(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, ".gitignore"), "w", encoding="utf-8") as f:
+                f.write(".strata-agent/\n")
+            with open(os.path.join(td, "MORNING_REPORT.md"), "w", encoding="utf-8") as f:
+                f.write("# Report\n")
+            ctrl = agent_mod.NightAgentController()
+            ctrl.workspace = td
+            ctrl.test_cmd = ""
+            ctrl.tasks = [{"id": 1, "title": "Build files", "verify_cmd": ""}]
+            ctrl.current_task_idx = 0
+            ok, msg = ctrl._verify_task(ctrl.tasks[0], set())
+            self.assertFalse(ok)
+            self.assertIn("0 project files", msg)
 
 
 if __name__ == "__main__":
