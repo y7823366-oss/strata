@@ -133,9 +133,10 @@ class KeyReader:
 # Headless Mode (used by start-server.bat, scripts, Docker, SSH)
 # ---------------------------------------------------------------------------
 def run_headless(eng: core.EngineController, autotune: bool = False):
+    runner_bin = eng.basalt_exe if eng.resolve_active_runner() == "basalt_cpu" else eng.llama_exe
     print(f"[STRATA] CPU      : {eng.hw.cpu_name} ({eng.hw.summary_badge()})")
     print(f"[STRATA] RAM      : {eng.hw.ram_total_gb:.1f} GB")
-    print(f"[STRATA] Binary   : {eng.llama_exe or 'NOT FOUND (' + core.llama_install_hint() + ')'}")
+    print(f"[STRATA] Runner   : {eng.resolve_active_runner()} ({runner_bin or 'NOT FOUND (' + core.llama_install_hint() + ')'})")
     print(f"[STRATA] Model    : {eng.model_info['name'] if eng.model_info else 'None found in ' + eng.models_dir}")
     print(f"[STRATA] API URL  : {eng.engine_base_url}/v1")
     print(f"[STRATA] Model ID : {eng.active_alias}")
@@ -250,6 +251,7 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
         return models[0]
 
     CONTROL_ITEMS = [
+        ("Runner Backend", "backend"),
         ("Compute Mode", "mode"),
         ("Perf Profile", "perf"),
         ("Context Size (-c)", "ctx"),
@@ -268,6 +270,11 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
     ]
 
     def control_value_str(key: str) -> str:
+        if key == "backend":
+            b_lbl = core.BACKENDS[eng.backend_idx]["label"]
+            act = eng.resolve_active_runner()
+            col = "#34d399" if act == "basalt_cpu" else "cyan"
+            return f"[bold {col}]{b_lbl}[/bold {col}] [dim]-> {act}[/dim]"
         if key == "mode":
             m_lbl = core.MODES[eng.mode_idx]["label"]
             if core.MODES[eng.mode_idx]["id"] == "auto_max":
@@ -312,7 +319,9 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
 
     def adjust_control(key: str, delta: int = 1):
         with eng.lock:
-            if key == "mode":
+            if key == "backend":
+                eng.backend_idx = (eng.backend_idx + delta) % len(core.BACKENDS)
+            elif key == "mode":
                 eng.mode_idx = (eng.mode_idx + delta) % len(core.MODES)
             elif key == "perf":
                 eng.perf_idx = (eng.perf_idx + delta) % len(core.PERF_PROFILES)
@@ -452,10 +461,10 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
 
             layout["right"].split(Layout(name="quick", size=5), Layout(name="logs", ratio=1))
             q_text = Text.from_markup(
+                f"[bold #34d399]Runner:[/bold #34d399] {eng.resolve_active_runner()}   "
                 f"[bold cyan]Mode:[/bold cyan] {eng.resolve_effective_mode()}   "
-                f"[bold cyan]KV:[/bold cyan] {core.KV_OPTIONS[eng.kv_idx]}   "
-                f"[bold cyan]Spec:[/bold cyan] {core.SPEC_OPTIONS[eng.spec_idx]}   "
-                f"[bold cyan]Pin:[/bold cyan] {'ON' if eng.cpu_strict else 'OFF'}\n"
+                f"[bold cyan]KV:[/bold cyan] {'fp16-vnni' if eng.resolve_active_runner() == 'basalt_cpu' else core.KV_OPTIONS[eng.kv_idx]}   "
+                f"[bold cyan]Spec:[/bold cyan] {'lossless-ngram' if eng.resolve_active_runner() == 'basalt_cpu' else core.SPEC_OPTIONS[eng.spec_idx]}\n"
                 f"[bold cyan]CPU:[/bold cyan] {eng.hw.cpu_name[:42]}   "
                 f"[dim][2] Settings · [3] Bench/Tune · [T] Auto-Tune[/dim]"
             )
@@ -499,8 +508,8 @@ def run_tui(eng: core.EngineController, autotune: bool = False):
             pr.add_row("Config", f"[dim]{eng.config_path}[/dim]")
             layout["presets"].update(Panel(pr, title="[bold]Universal Presets[/bold]", border_style="#34d399", box=box.ROUNDED))
 
-            preview = Text(" ".join(eng.build_flags()), style="cyan")
-            layout["flag_preview"].update(Panel(preview, title="[bold]Effective llama-server Flags[/bold]", border_style="dim", box=box.ROUNDED))
+            preview = Text(" ".join(eng.preview_flags()), style="cyan")
+            layout["flag_preview"].update(Panel(preview, title=f"[bold]Effective {eng.resolve_active_runner()} Flags[/bold]", border_style="dim", box=box.ROUNDED))
 
         elif view == 2:
             layout["body"].split(Layout(name="actions", size=11), Layout(name="results", ratio=1))

@@ -1,7 +1,10 @@
 # Model weights & archives (never commit large binaries)
 *.gguf
+*.basalt
 *.bin
 *.safetensors
+bin/*.exe
+bin/*.dll
 models/*.gguf
 models/**/*.gguf
 models/*.bin

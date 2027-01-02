@@ -293,6 +293,98 @@ class TestAutoModeAndFlags(unittest.TestCase):
             flags = eng.build_flags()
             self.assertNotIn("--spec-type", flags)
 
+    def test_basalt_runner_selection_and_llama_repack_load_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_basalt = os.path.join(td, "strata-basalt.exe")
+            with open(fake_basalt, "wb") as f:
+                f.write(b"MZ")
+
+            hw = core.HardwareProfile(
+                os_name="Windows",
+                cpu_name="Test 4C/8T AVX-512",
+                logical_cpus=8,
+                physical_cores=4,
+                p_cores=4,
+                core_groups=[(0x3, 0), (0xC, 0), (0x30, 0), (0xC0, 0)],
+                decode_threads=4,
+                batch_threads=6,
+                decode_mask_hex="0x55",
+                batch_mask_hex="0xff",
+                simd_badge="AVX-512",
+                ram_total_gb=15.7,
+            )
+            lfm_mi = {
+                "path": "lfm.gguf",
+                "name": "lfm.gguf",
+                "arch": "lfm2moe",
+                "has_ple": False,
+                "has_mtp": False,
+                "total_gb": 8.88,
+                "active_shard_gb": 8.88,
+                "experts": 64,
+            }
+            eng = self._make_engine(td, hw, lfm_mi)
+            eng.basalt_exe = fake_basalt
+
+            # 1. auto_basalt selects basalt_cpu on AVX-512 CPU for lfm2moe fitting in RAM
+            self.assertEqual(eng.resolve_active_runner(), "basalt_cpu")
+            bflags = eng.preview_flags()
+            self.assertEqual(bflags[bflags.index("-t") + 1], "6")
+            self.assertEqual(bflags[bflags.index("--spec-draft") + 1], "1")
+
+            # 2. Switching backend to llama_cpp falls back to llama-server AND enables `-lm none` CPU_REPACK when RAM headroom allows!
+            eng.hw.ram_total_gb = 32.0
+            eng.set_setting("backend", 2)  # llama_cpp
+            self.assertEqual(eng.resolve_active_runner(), "llama_cpp")
+            lflags = eng.build_flags()
+            self.assertEqual(lflags[lflags.index("-lm") + 1], "none")
+
+            # 3. Non-lfm2moe architecture automatically falls back to llama_cpp even in auto_basalt
+            eng.set_setting("backend", 0)  # auto_basalt
+            eng.model_info = {**lfm_mi, "arch": "qwen3moe"}
+            self.assertEqual(eng.resolve_active_runner(), "llama_cpp")
+
+    def test_dory2_k2_inspection_and_repack_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "Dory2-4B.gguf")
+            _write_synthetic_gguf_v3(
+                p,
+                [
+                    ("general.architecture", 8, "dory2"),
+                    ("general.name", 8, "Dory2 4B"),
+                    ("dory2.block_count", 4, 52),
+                    ("dory2.num_loops", 4, 4),
+                    ("dory2.ssm.conv_kernel", 4, 4),
+                ],
+                ["token_embd.weight", "blk.0.ssm_in.weight"],
+            )
+            m = core.inspect_gguf_header(p)
+            self.assertEqual(m["arch"], "dory2")
+            self.assertEqual(m["dory2_loops"], 4)
+            self.assertTrue(m["has_ssm"])
+            self.assertFalse(m["has_ple"])
+
+            hw = core.HardwareProfile(
+                os_name="Windows",
+                cpu_name="Test 4C/8T",
+                logical_cpus=8,
+                physical_cores=4,
+                p_cores=4,
+                core_groups=[(0x3, 0), (0xC, 0), (0x30, 0), (0xC0, 0)],
+                decode_threads=4,
+                batch_threads=6,
+                decode_mask_hex="0x55",
+                batch_mask_hex="0xff",
+                simd_badge="AVX-512",
+                ram_total_gb=15.7,
+            )
+            mi = {**m, "path": p, "name": "Dory2-4B.gguf", "total_gb": 2.51, "active_shard_gb": 2.51}
+            eng = self._make_engine(td, hw, mi)
+            flags = eng.build_flags()
+            self.assertEqual(flags[flags.index("-lm") + 1], "none")
+            self.assertIn("--override-kv", flags)
+            self.assertEqual(flags[flags.index("--override-kv") + 1], "dory2.num_loops=int:2")
+
 
 class TestRepoPrivacyAndPortability(unittest.TestCase):
     def test_no_hardcoded_user_paths_or_secrets(self):
@@ -317,6 +409,13 @@ class TestRepoPrivacyAndPortability(unittest.TestCase):
             "start-ui.sh",
             "start-ui-x.sh",
             "start-agent.sh",
+            "build-basalt.bat",
+            "build-basalt.sh",
+            os.path.join("basalt_cpu", "gguf_loader.hpp"),
+            os.path.join("basalt_cpu", "bpe_tokenizer.hpp"),
+            os.path.join("basalt_cpu", "vnni_kernels.hpp"),
+            os.path.join("basalt_cpu", "lfm2_model.hpp"),
+            os.path.join("basalt_cpu", "basalt_server.cpp"),
             "config.example.json",
             "README.md",
         ]

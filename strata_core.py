@@ -125,7 +125,26 @@ KV_OPTIONS = ["q4_0", "iq4_nl", "q8_0", "f16"]
 SPEC_OPTIONS = ["none", "draft-mtp", "ngram-cache", "ngram-simple", "ngram-mod"]
 REASONING_OPTIONS = ["off", "auto", "on"]
 THINK_BUDGET_OPTIONS = [0, 64, 128, 192, 256, 512, -1]
+DORY_LOOP_OPTIONS = [1, 2, 3, 4]
 SLOTS_OPTIONS = [1, 2, 4]
+
+BACKENDS = [
+    {
+        "id": "auto_basalt",
+        "label": "Auto (Basalt AVX-512 Native)",
+        "desc": "Auto-selects native C++20 Basalt AVX-512 VNNI runner when supported, else llama-server",
+    },
+    {
+        "id": "basalt_cpu",
+        "label": "Basalt-CPU AVX-512 VNNI",
+        "desc": "Standalone zero-overhead C++20 AVX-512 VNNI repacked MoE runner (lfm2moe)",
+    },
+    {
+        "id": "llama_cpp",
+        "label": "llama.cpp Server",
+        "desc": "Universal llama-server backend (CPU Repack / Vulkan / CUDA / Metal)",
+    },
+]
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +684,7 @@ def cleanup_orphan_on_port(port: int):
                         stderr=subprocess.DEVNULL,
                         timeout=2,
                     ).strip().lower()
-                    if "llama-server" in pname:
+                    if "llama-server" in pname or "strata-basalt" in pname:
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(pid)],
                             stdout=subprocess.DEVNULL,
@@ -680,7 +699,8 @@ def cleanup_orphan_on_port(port: int):
                 for conn in psutil.net_connections(kind="tcp"):
                     if conn.laddr and conn.laddr.port == port and conn.pid:
                         p = psutil.Process(conn.pid)
-                        if "llama-server" in p.name().lower():
+                        p_low = p.name().lower()
+                        if "llama-server" in p_low or "strata-basalt" in p_low:
                             p.kill()
             except Exception:
                 pass
@@ -691,7 +711,7 @@ def cleanup_orphan_on_port(port: int):
                     if line.strip().isdigit():
                         pid = int(line.strip())
                         comm = subprocess.check_output(["ps", "-p", str(pid), "-o", "comm="], text=True, stderr=subprocess.DEVNULL, timeout=2).strip().lower()
-                        if "llama-server" in comm:
+                        if "llama-server" in comm or "strata-basalt" in comm:
                             os.kill(pid, 9)
             except Exception:
                 pass
@@ -706,6 +726,40 @@ def llama_install_hint() -> str:
     if IS_MACOS:
         return "brew install llama.cpp"
     return "Build from https://github.com/ggml-org/llama.cpp or place llama-server in ./bin/"
+
+
+def find_basalt_server(explicit_path: str | None = None, config_path: str | None = None) -> str | None:
+    """Resolve native Strata-Basalt AVX-512 C++20 runner binary if compiled."""
+    exe_name = "strata-basalt.exe" if IS_WINDOWS else "strata-basalt"
+
+    def _valid(p: str | None) -> str | None:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+        return None
+
+    if _valid(explicit_path):
+        return _valid(explicit_path)
+    env_p = os.environ.get("STRATA_BASALT_EXE")
+    if _valid(env_p):
+        return _valid(env_p)
+    if config_path and os.path.isfile(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict) and _valid(cfg.get("basalt_exe")):
+                return _valid(cfg.get("basalt_exe"))
+        except Exception:
+            pass
+    for rel in (
+        os.path.join(PROJECT_ROOT, "bin", exe_name),
+        os.path.join(PROJECT_ROOT, exe_name),
+    ):
+        if _valid(rel):
+            return _valid(rel)
+    which_p = shutil.which("strata-basalt")
+    if _valid(which_p):
+        return _valid(which_p)
+    return None
 
 
 def find_llama_server(explicit_path: str | None = None, config_path: str | None = None) -> str | None:
@@ -1234,6 +1288,8 @@ def detect_hardware(llama_exe: str | None = None) -> HardwareProfile:
 
 def build_thread_options(hw: HardwareProfile) -> list[int]:
     opts = {hw.decode_threads, hw.physical_cores, hw.batch_threads, hw.logical_cpus}
+    if hw.logical_cpus >= 4:
+        opts.add(hw.logical_cpus - 1)
     for v in (1, 2, 4, 6, 8, 12, 16, 24, 32):
         if 1 <= v <= hw.logical_cpus:
             opts.add(v)
@@ -1273,6 +1329,7 @@ def inspect_gguf_header(path: str) -> dict:
         "has_ple": False,
         "has_mtp": False,
         "has_ssm": False,
+        "dory2_loops": 0,
         "shards": 1,
         "total_gb": 0.0,
         "active_shard_gb": 0.0,
@@ -1356,6 +1413,8 @@ def inspect_gguf_header(path: str) -> dict:
                         info["experts_used"] = v
                     elif k.endswith(".embedding_length_per_layer_input") or ".ple." in k:
                         info["has_ple"] = True
+                    elif k == "dory2.num_loops" and isinstance(v, int):
+                        info["dory2_loops"] = v
                     elif ".ssm." in k or ".shortconv." in k:
                         info["has_ssm"] = True
 
@@ -1518,6 +1577,7 @@ class EngineController:
         config_path: str = DEFAULT_CONFIG_PATH,
         bench_path: str | None = None,
         llama_exe: str | None = None,
+        basalt_exe: str | None = None,
         model_path: str | None = None,
         host: str = "127.0.0.1",
         port: int = 8080,
@@ -1535,6 +1595,7 @@ class EngineController:
         self.job = create_kill_on_close_job()
 
         self.llama_exe = find_llama_server(llama_exe, self.config_path)
+        self.basalt_exe = find_basalt_server(basalt_exe, self.config_path)
         self.hw = detect_hardware(self.llama_exe)
         self.thread_options = build_thread_options(self.hw)
 
@@ -1544,15 +1605,18 @@ class EngineController:
         self.api_key = api_key if api_key is not None else str(saved.get("api_key", "strata-local"))
         self.alias_cfg = alias if alias is not None else str(saved.get("alias", "auto"))
 
-        # Discover initial model
+        # Discover initial model (prefer saved model basename if present)
         if model_path and os.path.isfile(model_path):
             ap = os.path.abspath(model_path)
             self.model_info = {"path": ap, "name": os.path.basename(ap), **inspect_gguf_header(ap)}
         else:
             found = discover_models(self.models_dir)
-            self.model_info = found[0] if found else None
+            saved_model = str(saved.get("model") or "").strip()
+            chosen = next((m for m in found if m.get("name") == saved_model), None) if saved_model else None
+            self.model_info = chosen or (found[0] if found else None)
 
         # Default optimal settings for the host hardware
+        self.backend_idx = 0  # auto_basalt
         self.mode_idx = 0  # auto_max
         self.perf_idx = 0  # max_beast
         self.ctx_idx = CTX_OPTIONS.index(20480)
@@ -1564,6 +1628,7 @@ class EngineController:
         self.spec_idx = 0  # none
         self.reasoning_idx = 0  # off
         self.think_budget_idx = THINK_BUDGET_OPTIONS.index(192)
+        self.dory_loops_idx = DORY_LOOP_OPTIONS.index(2)  # k=2 accurate speed sweet spot
         self.disk_cache = True
         self.prompt_cache_dir = os.path.join(
             os.path.dirname(self.config_path) or PROJECT_ROOT,
@@ -1586,6 +1651,7 @@ class EngineController:
 
         # Runtime state
         self.proc = None
+        self._active_runner = "llama_cpp"
         self.logs: deque[str] = deque(maxlen=2000)
         self.start_time = time.time()
         self.boot_time = time.time()
@@ -1690,6 +1756,9 @@ class EngineController:
     def _apply_config_dict(self, cfg: dict):
         if not cfg:
             return
+        for i, b in enumerate(BACKENDS):
+            if b["id"] == cfg.get("backend_id"):
+                self.backend_idx = i
         for i, m in enumerate(MODES):
             if m["id"] == cfg.get("mode_id"):
                 self.mode_idx = i
@@ -1717,6 +1786,8 @@ class EngineController:
             self.reasoning_idx = REASONING_OPTIONS.index(cfg["reasoning"])
         if cfg.get("think_budget") in THINK_BUDGET_OPTIONS:
             self.think_budget_idx = THINK_BUDGET_OPTIONS.index(cfg["think_budget"])
+        if cfg.get("dory_loops") in DORY_LOOP_OPTIONS:
+            self.dory_loops_idx = DORY_LOOP_OPTIONS.index(cfg["dory_loops"])
         if isinstance(cfg.get("disk_cache"), bool):
             self.disk_cache = cfg["disk_cache"]
         if cfg.get("ngl") in NGL_OPTIONS:
@@ -1728,6 +1799,7 @@ class EngineController:
 
     def to_config_dict(self) -> dict:
         d = {
+            "backend_id": BACKENDS[self.backend_idx]["id"],
             "mode_id": MODES[self.mode_idx]["id"],
             "perf_id": PERF_PROFILES[self.perf_idx]["id"],
             "ctx": CTX_OPTIONS[self.ctx_idx],
@@ -1739,10 +1811,12 @@ class EngineController:
             "spec": SPEC_OPTIONS[self.spec_idx],
             "reasoning": REASONING_OPTIONS[self.reasoning_idx],
             "think_budget": THINK_BUDGET_OPTIONS[self.think_budget_idx],
+            "dory_loops": DORY_LOOP_OPTIONS[self.dory_loops_idx],
             "disk_cache": self.disk_cache,
             "ngl": NGL_OPTIONS[self.ngl_idx],
             "moe_cache": MOE_CACHE_OPTIONS[self.moe_cache_idx],
             "slots": SLOTS_OPTIONS[self.slots_idx],
+            "model": self.model_info["name"] if self.model_info else "",
             "api_key": self.api_key,
             "alias": self.alias_cfg,
         }
@@ -1781,7 +1855,9 @@ class EngineController:
     def set_setting(self, key: str, value) -> bool:
         with self.lock:
             try:
-                if key == "mode" and int(value) in range(len(MODES)):
+                if key == "backend" and int(value) in range(len(BACKENDS)):
+                    self.backend_idx = int(value)
+                elif key == "mode" and int(value) in range(len(MODES)):
                     self.mode_idx = int(value)
                 elif key == "perf" and int(value) in range(len(PERF_PROFILES)):
                     self.perf_idx = int(value)
@@ -1803,6 +1879,8 @@ class EngineController:
                     self.reasoning_idx = int(value)
                 elif key == "think_budget" and int(value) in range(len(THINK_BUDGET_OPTIONS)):
                     self.think_budget_idx = int(value)
+                elif key == "dory_loops" and int(value) in range(len(DORY_LOOP_OPTIONS)):
+                    self.dory_loops_idx = int(value)
                 elif key == "disk_cache":
                     self.disk_cache = bool(value)
                 elif key == "ngl" and int(value) in range(len(NGL_OPTIONS)):
@@ -1902,7 +1980,70 @@ class EngineController:
             return "moe_4tier"
         return "dense_fit"
 
+    def resolve_active_runner(self, override: dict | None = None) -> str:
+        """Select `basalt_cpu` (native C++20 AVX-512 VNNI engine) when available & compatible, else `llama_cpp`."""
+        ov = override or {}
+        forced = ov.get("runner")
+        if forced in ("basalt_cpu", "llama_cpp"):
+            if forced == "basalt_cpu" and (not self.basalt_exe or not os.path.isfile(self.basalt_exe)):
+                return "llama_cpp"
+            return forced
+
+        backend_id = BACKENDS[self.backend_idx]["id"]
+        if backend_id == "llama_cpp":
+            return "llama_cpp"
+        if not self.basalt_exe or not os.path.isfile(self.basalt_exe):
+            return "llama_cpp"
+
+        mi = self.model_info or {}
+        if mi.get("arch") != "lfm2moe":
+            return "llama_cpp"
+
+        total_gb = float(mi.get("total_gb") or 0.0)
+        ram_gb = self.hw.ram_total_gb or 16.0
+        if total_gb > 0 and ram_gb < (total_gb + 2.5):
+            return "llama_cpp"
+
+        if backend_id == "basalt_cpu":
+            return "basalt_cpu"
+
+        # auto_basalt: activate on AVX-512 hosts whenever effective compute mode is pure CPU
+        eff_mode = ov.get("eff_mode", self.resolve_effective_mode())
+        if eff_mode == "cpu_turbo" and "AVX-512" in (self.hw.simd_badge or ""):
+            return "basalt_cpu"
+        return "llama_cpp"
+
+    def build_basalt_flags(self, override: dict | None = None) -> list[str]:
+        ov = override or {}
+        ctx = CTX_OPTIONS[self.ctx_idx]
+        reas = REASONING_OPTIONS[self.reasoning_idx]
+        tb_val = 0 if reas == "off" else int(ov.get("think_budget", THINK_BUDGET_OPTIONS[self.think_budget_idx]))
+        if "t" in ov:
+            bt = int(ov["t"])
+        elif self.perf_idx != 2 and self.thread_options[self.thread_idx] == self.hw.decode_threads:
+            # Empirical optimum on AVX-512 SMT CPUs (e.g. 6T on 4C/8T): max prefill + steady-state decode
+            bt = self.effective_batch_threads()
+        else:
+            bt = self.effective_threads()
+        spec = ov.get("spec", SPEC_OPTIONS[self.spec_idx])
+        spec_on = bool(ov.get("basalt_spec", spec != "off"))
+        return [
+            "-c", str(ctx),
+            "-t", str(bt),
+            "--reasoning", reas,
+            "--reasoning-budget", str(tb_val),
+            "--spec-draft", "1" if spec_on else "0",
+        ]
+
+    def preview_flags(self, override: dict | None = None) -> list[str]:
+        if self.resolve_active_runner(override) == "basalt_cpu":
+            return self.build_basalt_flags(override)
+        return self.build_flags(override)
+
     def describe_compute_target(self) -> str:
+        if self.resolve_active_runner() == "basalt_cpu":
+            uma_tag = " (UMA Bypass)" if self.hw.has_only_uma_gpu else ""
+            return f"Basalt-CPU {self.hw.simd_badge} VNNI{uma_tag}"
         eff = self.resolve_effective_mode()
         if eff == "cpu_turbo":
             pin = f" {self.hw.decode_mask_hex}" if (self.cpu_strict and self.hw.decode_mask_hex and self.effective_threads() == self.hw.decode_threads) else ""
@@ -1931,6 +2072,7 @@ class EngineController:
         slots = SLOTS_OPTIONS[self.slots_idx]
 
         mi = self.model_info or {}
+        arch = str(mi.get("arch") or "")
         has_ple = bool(mi.get("has_ple"))
         total_gb = float(mi.get("total_gb") or 0.0)
         ram_gb = self.hw.ram_total_gb or 16.0
@@ -1940,6 +2082,15 @@ class EngineController:
             lzm = "on" if ram_gb < (total_gb + 4.5) else "off"
         else:
             lzm = "auto"
+
+        # Unlock GGML_CPU_REPACK (-lm none) on CPU when model fits comfortably in RAM without PLE
+        use_repack = (
+            eff_mode == "cpu_turbo"
+            and not has_ple
+            and total_gb > 0.0
+            and ram_gb >= (total_gb + 4.0)
+        )
+        load_mode = str(ov.get("load_mode") or ("none" if use_repack else "mmap"))
 
         # Adaptive prompt cache & SSM checkpoints based on RAM budget
         if ram_gb < 20:
@@ -1953,7 +2104,7 @@ class EngineController:
             ctx_cp = "16"
 
         flags = [
-            "-lm", "mmap",
+            "-lm", load_mode,
             "-lzm", lzm,
             "-c", str(ctx),
             "-np", str(slots),
@@ -1964,6 +2115,11 @@ class EngineController:
             "-t", str(eff_t),
             "-tb", str(eff_tb),
         ]
+
+        # Elastic Latent Recurrence loop count for Dory2 (default k=2 accuracy/speed sweet spot)
+        if arch == "dory2":
+            k_loops = int(ov.get("dory_loops", DORY_LOOP_OPTIONS[self.dory_loops_idx]))
+            flags += ["--override-kv", f"dory2.num_loops=int:{k_loops}"]
 
         # Split physical-core decode affinity vs SMT batch affinity
         use_split_masks = ov.get("use_split_masks", True)
@@ -2096,7 +2252,10 @@ class EngineController:
         self.prewarm_stop = False
         self.compute_status_str = self.describe_compute_target()
 
-        if not self.llama_exe or not os.path.isfile(self.llama_exe):
+        runner = self.resolve_active_runner(flag_override)
+        self._active_runner = runner
+
+        if runner != "basalt_cpu" and (not self.llama_exe or not os.path.isfile(self.llama_exe)):
             self.logs.append("[ERROR] llama-server binary not found!")
             self.logs.append(f"[HINT] Install with: {llama_install_hint()}")
             self.logs.append("       Or pass --llama-exe /path/to/llama-server")
@@ -2108,13 +2267,37 @@ class EngineController:
             self.logs.append("2. Select/refresh model in the UI")
             return
 
+        perf = PERF_PROFILES[self.perf_idx]
+        if runner == "basalt_cpu":
+            flags = self.build_basalt_flags(flag_override)
+            cmd = [
+                self.basalt_exe,
+                "-m", self.model_info["path"],
+                "--alias", self.server_aliases,
+                "--host", self.host,
+                "--port", str(self.port),
+                "--api-key", self.api_key,
+                *flags,
+                "--metrics",
+            ]
+            self.prewarm_pct = 100.0
+            self.prewarm_status = "100% Repacked in 64B VNNI RAM"
+            self.logs.append(f"[HW] {self.hw.cpu_name} | {self.hw.summary_badge()} | {self.hw.ram_total_gb:.1f} GB RAM")
+            self.logs.append(f"[ENGINE] Basalt-CPU Native C++20 AVX-512 VNNI | Profile: {perf['label']}")
+            self.logs.append(f"[FLAGS] {' '.join(flags)}")
+            try:
+                self.proc = start_contained_process(cmd, perf, self.job)
+                threading.Thread(target=self._read_output, args=(self.proc,), daemon=True).start()
+            except Exception as e:
+                self.logs.append(f"[ERROR] Failed to start strata-basalt: {e}")
+            return
+
         if self.disk_cache:
             try:
                 os.makedirs(self.prompt_cache_dir, exist_ok=True)
             except Exception:
                 pass
         flags = self.build_flags(flag_override)
-        perf = PERF_PROFILES[self.perf_idx]
         cmd = [
             self.llama_exe,
             "-m", self.model_info["path"],
@@ -2355,18 +2538,36 @@ class EngineController:
 
         def _worker():
             mi = self.model_info or {}
-            candidates: list[dict] = [
+            candidates: list[dict] = []
+            if (
+                self.basalt_exe
+                and os.path.isfile(self.basalt_exe)
+                and mi.get("arch") == "lfm2moe"
+                and "AVX-512" in (self.hw.simd_badge or "")
+            ):
+                candidates.append({
+                    "name": f"Basalt AVX-512 VNNI ({self.hw.batch_threads}T)",
+                    "override": {"runner": "basalt_cpu", "eff_mode": "cpu_turbo", "t": self.hw.batch_threads},
+                    "apply": {"backend_id": "auto_basalt", "mode_id": "cpu_turbo", "threads": self.hw.batch_threads, "cpu_strict": False},
+                })
+                if self.hw.decode_threads != self.hw.batch_threads:
+                    candidates.append({
+                        "name": f"Basalt AVX-512 VNNI ({self.hw.decode_threads}T P-Core)",
+                        "override": {"runner": "basalt_cpu", "eff_mode": "cpu_turbo", "t": self.hw.decode_threads},
+                        "apply": {"backend_id": "auto_basalt", "mode_id": "cpu_turbo", "threads": self.hw.decode_threads, "cpu_strict": True},
+                    })
+            candidates.extend([
                 {
-                    "name": f"CPU P-Core Split ({self.hw.decode_threads}T/{self.hw.batch_threads}T)",
-                    "override": {"eff_mode": "cpu_turbo", "t": self.hw.decode_threads, "tb": self.hw.batch_threads, "cpu_strict": True, "use_split_masks": True, "spec": "none"},
-                    "apply": {"mode_id": "cpu_turbo", "threads": self.hw.decode_threads, "cpu_strict": True, "spec": "none"},
+                    "name": f"llama.cpp P-Core Split ({self.hw.decode_threads}T/{self.hw.batch_threads}T)",
+                    "override": {"runner": "llama_cpp", "eff_mode": "cpu_turbo", "t": self.hw.decode_threads, "tb": self.hw.batch_threads, "cpu_strict": True, "use_split_masks": True, "spec": "none"},
+                    "apply": {"backend_id": "llama_cpp", "mode_id": "cpu_turbo", "threads": self.hw.decode_threads, "cpu_strict": True, "spec": "none"},
                 },
                 {
-                    "name": f"CPU All-Core Flex ({self.hw.batch_threads}T)",
-                    "override": {"eff_mode": "cpu_turbo", "t": self.hw.batch_threads, "tb": self.hw.batch_threads, "cpu_strict": False, "use_split_masks": False, "spec": "none"},
-                    "apply": {"mode_id": "cpu_turbo", "threads": self.hw.batch_threads, "cpu_strict": False, "spec": "none"},
+                    "name": f"llama.cpp All-Core Flex ({self.hw.batch_threads}T)",
+                    "override": {"runner": "llama_cpp", "eff_mode": "cpu_turbo", "t": self.hw.batch_threads, "tb": self.hw.batch_threads, "cpu_strict": False, "use_split_masks": False, "spec": "none"},
+                    "apply": {"backend_id": "llama_cpp", "mode_id": "cpu_turbo", "threads": self.hw.batch_threads, "cpu_strict": False, "spec": "none"},
                 },
-            ]
+            ])
             if self.hw.best_discrete_gpu:
                 g = self.hw.best_discrete_gpu
                 eff_g = "moe_4tier" if mi.get("experts", 0) > 0 and (g.total_mib / 1024.0) < (float(mi.get("active_shard_gb", 0.0)) + 1.5) else "dense_fit"
@@ -2493,8 +2694,10 @@ class EngineController:
             tel["draft_acc"] = int(prom.get("llamacpp:spec_decode_num_accepted_tokens_total", 0))
 
             # Trigger automatic background Shard-1 warm-up shortly after /health becomes ok
+            # (Skip when Basalt-CPU is active since 100% of weights are already repacked in aligned RAM!)
             if (
                 tel["health_ok"]
+                and self._active_runner != "basalt_cpu"
                 and self.auto_prewarm
                 and not self.autotune_running
                 and not self.prewarm_running
@@ -2526,6 +2729,7 @@ class EngineController:
     def settings_payload(self) -> dict:
         return {
             "current": {
+                "backend": self.backend_idx,
                 "mode": self.mode_idx,
                 "perf": self.perf_idx,
                 "ctx": self.ctx_idx,
@@ -2543,6 +2747,7 @@ class EngineController:
                 "slots": self.slots_idx,
             },
             "options": {
+                "backend": BACKENDS,
                 "mode": MODES,
                 "perf": [{"id": p["id"], "label": p["label"]} for p in PERF_PROFILES],
                 "ctx": [{"label": f"{v:,}"} for v in CTX_OPTIONS],
@@ -2585,6 +2790,8 @@ class EngineController:
             "status": self.status(),
             "dirty": self.dirty,
             "hardware": self.hw.to_dict(),
+            "active_runner": self.resolve_active_runner(),
+            "basalt_available": bool(self.basalt_exe and os.path.isfile(self.basalt_exe)),
             "effective_mode": self.resolve_effective_mode(),
             "model": {
                 "name": m.get("name"),
@@ -2619,7 +2826,7 @@ class EngineController:
             "ui_port": ui_port,
             "api_key": self.api_key,
             "settings": self.settings_payload(),
-            "flags_preview": self.build_flags(),
+            "flags_preview": self.preview_flags(),
             "gpu_status": self.compute_status_str,
             "effective_threads": self.effective_threads(),
             "effective_batch_threads": self.effective_batch_threads(),

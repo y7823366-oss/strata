@@ -250,7 +250,7 @@ td .best{color:var(--teal);font-weight:700}
       <div class="hw-kv"><div class="k">CPU Topology</div><div class="v" id="hwCpu">—</div><div class="s" id="hwMask">—</div></div>
       <div class="hw-kv"><div class="k">SIMD / ISA</div><div class="v" id="hwSimd">—</div><div class="s" id="hwThreads">—</div></div>
       <div class="hw-kv"><div class="k">Accelerator</div><div class="v" id="hwGpu">—</div><div class="s" id="hwGpuSub">—</div></div>
-      <div class="hw-kv"><div class="k">llama-server</div><div class="v" id="hwBin">—</div><div class="s" id="hwRam">—</div></div>
+      <div class="hw-kv"><div class="k">Runner Engine</div><div class="v" id="hwBin">—</div><div class="s" id="hwRam">—</div></div>
     </div>
 
     <div class="grid" id="chartsRow" style="margin-top:14px">
@@ -270,7 +270,7 @@ td .best{color:var(--teal);font-weight:700}
           <div id="setRows"></div>
         </div>
         <div class="panel" style="margin-top:14px">
-          <h3>Effective llama-server flags</h3>
+          <h3>Effective engine flags</h3>
           <div id="flagsBox"></div>
         </div>
       </div>
@@ -475,7 +475,8 @@ function renderOverview(){
   const e = S.engine, t = S.telemetry, hw = S.hardware||{};
   const reading = S.status.code==="prefill";
   const val = reading ? e.prompt_tps : e.pred_tps;
-  $("#effModeTag").textContent = S.effective_mode ? S.effective_mode.toUpperCase() : "";
+  const runnerTag = S.active_runner === "basalt_cpu" ? "BASALT AVX-512 · " : "";
+  $("#effModeTag").textContent = runnerTag + (S.effective_mode ? S.effective_mode.toUpperCase() : "");
   $("#speedVal").innerHTML = (val>0 ? val.toFixed(1) : "--") +
     `<small>tok/s ${reading?"prefill":"decode"}</small>`;
   const pp = S.prompt_progress;
@@ -509,8 +510,13 @@ function renderOverview(){
     $("#hwGpu").textContent = "CPU-only";
     $("#hwGpuSub").textContent = "No Vulkan/CUDA/Metal GPU detected";
   }
-  $("#hwBin").textContent = hw.llama_exe_found ? (hw.llama_version || "Found") : "NOT FOUND";
-  $("#hwRam").textContent = hw.llama_exe_found ? `${hw.ram_total_gb} GB RAM · ${hw.os_name}` : (hw.install_hint || "Install llama.cpp");
+  if(S.active_runner === "basalt_cpu"){
+    $("#hwBin").textContent = "Basalt AVX-512 VNNI";
+    $("#hwRam").textContent = `C++20 Native · ${hw.ram_total_gb} GB RAM`;
+  }else{
+    $("#hwBin").textContent = hw.llama_exe_found ? (hw.llama_version || "Found") : "NOT FOUND";
+    $("#hwRam").textContent = hw.llama_exe_found ? `${hw.ram_total_gb} GB RAM · ${hw.os_name}` : (hw.install_hint || "Install llama.cpp");
+  }
 
   spark($("#cTps"), S.histories.tps, "#38d1b2");
   spark($("#cCpu"), S.histories.cpu, "#6ba3e8", true, 100);
@@ -524,6 +530,7 @@ function renderOverview(){
 }
 
 const SETTING_META = [
+  ["backend","Runner backend","select"],
   ["mode","Compute mode","select"],
   ["perf","Performance profile","select"],
   ["ctx","Context size (-c)","select"],
